@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 use crate::compression::Compress;
-use crate::protocol::body::Body;
+use crate::protocol::body::{Body, MultipartWriter};
 use crate::protocol::cookie_store::{CookieOptions, CookieStore};
 use crate::protocol::field_lines::FieldLines;
 use crate::protocol::status::HttpStatus;
@@ -351,6 +351,21 @@ impl<'a> HttpResponse<'a, Uninit> {
         buf.clear();
         buf.extend_from_slice(v.as_ref().as_bytes());
         self.pooled(buf, "text/plain")
+    }
+
+    pub fn multipart<F: FnOnce(&mut MultipartWriter)>(self, build: F) -> HttpResponse<'a, Ready> {
+        self.multipart_as("form-data", build)
+    }
+
+    pub fn multipart_as<F: FnOnce(&mut MultipartWriter)>(
+        self,
+        subtype: &'static str,
+        build: F,
+    ) -> HttpResponse<'a, Ready> {
+        let mut w = MultipartWriter::new(subtype);
+        build(&mut w);
+        let (body, len, content_type) = w.finish();
+        self.with_body(body, content_type, Some(len))
     }
 
     pub fn bytes<V: Into<Bytes>, C: Into<Cow<'static, str>>>(

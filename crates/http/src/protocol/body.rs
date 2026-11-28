@@ -27,7 +27,7 @@ pub use json::{IntoJsonValue, JsonValue, ToJson};
 
 use crate::HttpStatus;
 use crate::protocol::body::json::{JsonRef, RawJson};
-use crate::protocol::body::multipart::Multipart;
+pub(crate) use crate::protocol::body::multipart::{Multipart, MultipartWriter};
 use crate::server::Connection;
 use bytes::Bytes;
 use tokio::io::AsyncRead;

@@ -19,9 +19,20 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+use crate::protocol::Body;
+use crate::protocol::body::ToJson;
+use crate::server::WorkerScratch;
+use bytes::Bytes;
 use memchr::memmem;
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, Take};
 
 const OCTET_STREAM: &str = "application/octet-stream";
+const STREAM_THRESHOLD: usize = 16 * 1024;
+type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 
 #[derive(thiserror::Error, Debug)]
 pub enum MultipartError {
@@ -220,4 +231,213 @@ fn closing_quote(s: &str) -> Option<usize> {
         i = p + 2;
     }
     None
+}
+
+pub struct MultipartWriter {
+    buf: Vec<u8>,
+    boundary: String,
+    subtype: &'static str,
+    cuts: Vec<(usize, BoxRead, u64)>,
+    stream_len: u64,
+}
+
+impl MultipartWriter {
+    pub(crate) fn new(subtype: &'static str) -> Self {
+        let mut buf = WorkerScratch::take_body_buf();
+        buf.clear();
+        Self {
+            buf,
+            boundary: new_boundary(),
+            subtype,
+            cuts: Vec::new(),
+            stream_len: 0,
+        }
+    }
+
+    pub fn text(&mut self, name: &str, value: &str) -> &mut Self {
+        self.header(Some(name), None, None);
+        self.buf.extend_from_slice(value.as_bytes());
+        self.buf.extend_from_slice(b"\r\n");
+        self
+    }
+
+    pub fn field(&mut self, name: &str, content_type: &str, data: &[u8]) -> &mut Self {
+        self.header(Some(name), None, Some(content_type));
+        self.buf.extend_from_slice(data);
+        self.buf.extend_from_slice(b"\r\n");
+        self
+    }
+
+    pub fn file(
+        &mut self,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        data: &[u8],
+    ) -> &mut Self {
+        self.header(Some(name), Some(filename), Some(content_type));
+        self.buf.extend_from_slice(data);
+        self.buf.extend_from_slice(b"\r\n");
+        self
+    }
+
+    pub fn json<V: ToJson + ?Sized>(&mut self, name: &str, value: &V) -> &mut Self {
+        self.header(Some(name), None, Some("application/json"));
+        value.write_json(&mut self.buf);
+        self.buf.extend_from_slice(b"\r\n");
+        self
+    }
+
+    pub fn part(&mut self, content_type: &str, data: &[u8]) -> &mut Self {
+        self.header(None, None, Some(content_type));
+        self.buf.extend_from_slice(data);
+        self.buf.extend_from_slice(b"\r\n");
+        self
+    }
+
+    pub fn file_bytes(&mut self, name: &str, filename: &str, ct: &str, data: Bytes) -> &mut Self {
+        if data.len() < STREAM_THRESHOLD {
+            return self.file(name, filename, ct, &data);
+        }
+        let len = data.len() as u64;
+        self.file_stream(name, filename, ct, io::Cursor::new(data), len)
+    }
+
+    pub fn file_stream<R>(
+        &mut self,
+        name: &str,
+        filename: &str,
+        ct: &str,
+        reader: R,
+        len: u64,
+    ) -> &mut Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        self.header(Some(name), Some(filename), Some(ct));
+        self.cuts.push((self.buf.len(), Box::new(reader), len));
+        self.stream_len += len;
+        self.buf.extend_from_slice(b"\r\n");
+        self
+    }
+
+    fn header(&mut self, name: Option<&str>, filename: Option<&str>, ct: Option<&str>) {
+        let b = &mut self.buf;
+        b.extend_from_slice(b"--");
+        b.extend_from_slice(self.boundary.as_bytes());
+        b.extend_from_slice(b"\r\n");
+        if let Some(name) = name {
+            b.extend_from_slice(b"Content-Disposition: form-data; name=");
+            quoted(b, name);
+            if let Some(f) = filename {
+                b.extend_from_slice(b"; filename=");
+                quoted(b, f);
+            }
+            b.extend_from_slice(b"\r\n");
+        }
+        if let Some(ct) = ct {
+            b.extend_from_slice(b"Content-Type: ");
+            b.extend(ct.bytes().filter(|&c| c != b'\r' && c != b'\n'));
+            b.extend_from_slice(b"\r\n");
+        }
+        b.extend_from_slice(b"\r\n");
+    }
+
+    pub(crate) fn finish(mut self) -> (Body, u64, String) {
+        self.buf.extend_from_slice(b"--");
+        self.buf.extend_from_slice(self.boundary.as_bytes());
+        self.buf.extend_from_slice(b"--\r\n");
+
+        let content_type = format!("multipart/{}; boundary={}", self.subtype, self.boundary);
+        let total = self.buf.len() as u64 + self.stream_len;
+
+        if self.cuts.is_empty() {
+            return (
+                Body::PooledVec {
+                    bytes: self.buf,
+                    content_type: None,
+                },
+                total,
+                content_type,
+            );
+        }
+        let reader = SegmentReader {
+            buf: Bytes::from(self.buf),
+            cuts: self
+                .cuts
+                .into_iter()
+                .map(|(at, r, len)| (at, r.take(len)))
+                .collect(),
+            pos: 0,
+            active: None,
+        };
+        (Body::from_stream(reader, total, None), total, content_type)
+    }
+}
+
+fn quoted(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    for &b in s.as_bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"%22"),
+            b'\r' => out.extend_from_slice(b"%0D"),
+            b'\n' => out.extend_from_slice(b"%0A"),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+fn new_boundary() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Relaxed);
+    let s = RandomState::new();
+    format!("----boomerang{:016x}{:016x}", s.hash_one(n), s.hash_one(!n))
+}
+
+struct SegmentReader {
+    buf: Bytes,
+    cuts: VecDeque<(usize, Take<BoxRead>)>,
+    pos: usize,
+    active: Option<Take<BoxRead>>,
+}
+
+impl AsyncRead for SegmentReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(r) = this.active.as_mut() {
+                let before = out.filled().len();
+                ready!(Pin::new(&mut *r).poll_read(cx, out))?;
+                if out.filled().len() > before {
+                    return Poll::Ready(Ok(()));
+                }
+                if r.limit() > 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "multipart part ended before its declared length",
+                    )));
+                }
+                this.active = None;
+                continue;
+            }
+            let end = this.cuts.front().map_or(this.buf.len(), |c| c.0);
+            if this.pos < end {
+                let n = (end - this.pos).min(out.remaining());
+                out.put_slice(&this.buf[this.pos..this.pos + n]);
+                this.pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            match this.cuts.pop_front() {
+                Some((_, r)) => this.active = Some(r),
+                None => return Poll::Ready(Ok(())),
+            }
+        }
+    }
 }
