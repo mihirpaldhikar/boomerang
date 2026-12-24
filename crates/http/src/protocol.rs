@@ -38,5 +38,5 @@ pub(crate) use response::{HttpResponse, ResponseHook, ResponseParts, Uninit};
 pub use status::HttpStatus;
 pub(crate) use stream::StreamPoll;
 pub use stream::{
-    IntoBodyStream, StreamChunk, StreamClosed, StreamReceiver, StreamSender, stream_channel,
+    IntoBodyStream, StreamChunk, StreamClosed, StreamReceiver, StreamSender, stream_channel, BinaryEncode, BinWriter
 };

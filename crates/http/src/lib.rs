@@ -35,8 +35,8 @@ pub use http_macros::{json, route, static_files};
 pub use bytes as __bytes;
 
 pub use protocol::{
-    HttpMethod, HttpStatus, IntoBodyStream, IpCidr, ProxyHeaderMode, StreamChunk, StreamClosed,
-    StreamReceiver, StreamSender, TrustedProxies, stream_channel,
+    BinWriter, BinaryEncode, HttpMethod, HttpStatus, IntoBodyStream, IpCidr, ProxyHeaderMode,
+    StreamChunk, StreamClosed, StreamReceiver, StreamSender, TrustedProxies, stream_channel,
 };
 pub use router::{
     __register_route, MiddlewareHandler, RouteDefinition, RouteEntry, RouteHandler, SmallFuture,
@@ -45,7 +45,6 @@ pub use server::{
     CachePadded, HttpCall, HttpServer, HttpServerError, PerCore, RestartContext, worker_id,
 };
 pub use tls::{AcmeChallengeMode, TlsConfig};
-
 #[doc(hidden)]
 pub mod __json {
     pub use crate::protocol::{IntoJsonValue, JsonValue};
